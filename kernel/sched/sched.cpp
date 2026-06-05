@@ -439,6 +439,15 @@ constexpr u64 kKernelStackBytes = 64 * 1024; // 64 KiB per task — bumped from 
 // with the task's identity attached.
 constexpr u64 kStackCanary = 0xC0DEB0B0CAFED00DULL;
 
+// kheap free-poison. KFree() overwrites a freed allocation with 0xDE
+// bytes, so a freed Task struct reads this value in every u64 field
+// until the slab slot is reused. The scheduler pick paths use it to
+// name a reaper-UAF (a freed Task re-entering the runqueue / being
+// resumed) at the exact frame instead of silently wild-jumping.
+// Instrumentation for the debug/reaper-instrumentation branch — remove
+// with the branch once the root holder is identified.
+constexpr u64 kHeapFreePoison = 0xDEDEDEDEDEDEDEDEULL;
+
 // Two-level priority queue: Normal and Idle. Schedule() drains
 // Normal first; Idle tasks only run when Normal is empty. Each
 // queue is FIFO round-robin within its priority band. Promoting
@@ -786,6 +795,14 @@ void RunqueuePushOn(cpu::PerCpu* target, Task* t)
     // its AS is gone, and the reaper holds the only legitimate
     // reference. Silently accepting it would crash the next Schedule().
     KASSERT(t->state != TaskState::Dead, "sched", "RunqueuePush of Dead task");
+    // Reaper-UAF detector (debug/reaper-instrumentation): a KFree'd Task
+    // reads 0xDE free-poison in every field. Re-pushing one onto a
+    // runqueue is the root of the silent post-reap freeze — name it here
+    // before Schedule() resumes garbage. See kHeapFreePoison.
+    if (__builtin_expect(t->id == kHeapFreePoison, 0))
+    {
+        core::PanicWithValue("sched", "RunqueuePush of a freed (reaped) task — UAF root", reinterpret_cast<u64>(t));
+    }
     t->next = nullptr;
     Task*& head = (t->priority == TaskPriority::Idle) ? RunqHeadIdle(target) : RunqHeadNormal(target);
     Task*& tail = (t->priority == TaskPriority::Idle) ? RunqTailIdle(target) : RunqTailNormal(target);
@@ -2512,6 +2529,16 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags)
     // future debug session, force state to Ready so the dispatcher's
     // book-keeping stays internally consistent, and continue. The
     // release build was already doing exactly this silently.
+    //
+    // Reaper-UAF detector (debug/reaper-instrumentation): if Schedule()
+    // ever pops a task carrying 0xDE free-poison, the reaper freed a task
+    // that was still reachable — this is the resume-UAF root. Panic here
+    // instead of context-switching into freed/garbage memory.
+    if (__builtin_expect(next->id == kHeapFreePoison, 0))
+    {
+        core::PanicWithValue("sched", "Schedule() popped a freed (reaped) task — resume UAF root",
+                             reinterpret_cast<u64>(next));
+    }
     if (__builtin_expect(next->state != TaskState::Ready, 0))
     {
         arch::SerialWrite("[sched] WARN: popped task not Ready; state=");
@@ -5227,24 +5254,57 @@ namespace
             {
                 bool on_runq = false;
                 bool is_current = false;
+                bool on_waitq = false;
+                bool on_sleepq = false;
+                bool in_defer = false;
                 ::duetos::u32 cur_cpu = 0;
+                ::duetos::u32 defer_cpu = 0;
                 {
                     sync::IrqFlags lf = sync::SpinLockAcquire(g_sched_lock);
                     on_runq = ForEachRunqueueTask([dead](Task* t) { return t == dead; });
+                    // === reaper-UAF instrumentation: holders the original
+                    // guard didn't check (debug/reaper-instrumentation). A
+                    // reaped task must NOT still point at a wait queue
+                    // (cleared on wake) nor sit on the timer sleep queue
+                    // (removed on wake); either lets a holder resurrect it
+                    // after free. These are prime suspects for the silent
+                    // post-reap freeze that the runqueue / current_task
+                    // checks cannot catch.
+                    on_waitq = (dead->waiting_on != nullptr);
+                    for (Task* s = g_sleep_head; s != nullptr; s = s->sleep_next)
+                    {
+                        if (s == dead)
+                        {
+                            on_sleepq = true;
+                            break;
+                        }
+                    }
                     const u32 lim = arch::SmpCpuIdLimit();
                     for (u32 i = 0; i < lim; ++i)
                     {
                         cpu::PerCpu* p = arch::SmpGetPercpu(i);
-                        if (p != nullptr && p->current_task == dead)
+                        if (p == nullptr)
+                        {
+                            continue;
+                        }
+                        if (p->current_task == dead)
                         {
                             is_current = true;
                             cur_cpu = i;
-                            break;
+                        }
+                        // SchedFinishTaskSwitch must have cleared the per-CPU
+                        // deferred-zombie slot when it promoted `dead` to
+                        // g_zombies; a slot still naming it means the
+                        // promote/clear handoff raced.
+                        if (p->ctxsw_dying_task_to_zombie == static_cast<void*>(dead))
+                        {
+                            in_defer = true;
+                            defer_cpu = i;
                         }
                     }
                     sync::SpinLockRelease(g_sched_lock, lf);
                 }
-                if (on_runq || is_current)
+                if (on_runq || is_current || on_waitq || on_sleepq || in_defer)
                 {
                     arch::SerialLineGuard guard;
                     arch::SerialWrite("\n[sched/reaper] REACHABLE TASK ABOUT TO BE FREED — UAF root  task=");
@@ -5256,10 +5316,18 @@ namespace
                     arch::SerialWrite("\"  state=");
                     arch::SerialWriteHex(static_cast<::duetos::u64>(dead->state));
                     arch::SerialWrite(on_runq ? "  [STILL ON A RUNQUEUE]" : "");
+                    arch::SerialWrite(on_waitq ? "  [waiting_on != null]" : "");
+                    arch::SerialWrite(on_sleepq ? "  [STILL ON SLEEP QUEUE]" : "");
                     if (is_current)
                     {
                         arch::SerialWrite("  [IS current_task on cpu ");
                         arch::SerialWriteHex(cur_cpu);
+                        arch::SerialWrite("]");
+                    }
+                    if (in_defer)
+                    {
+                        arch::SerialWrite("  [IN ctxsw defer slot on cpu ");
+                        arch::SerialWriteHex(defer_cpu);
                         arch::SerialWrite("]");
                     }
                     arch::SerialWrite("\n");
@@ -5292,10 +5360,15 @@ namespace
                 AllTasksUnlink(dead);
                 sync::SpinLockRelease(g_sched_lock, lf);
             }
+            const u64 dead_id = dead->id;
             mm::KFree(dead);
             SchedCpuIncReaped();
 
-            core::LogWithValue(core::LogLevel::Info, "sched/reaper", "reaped task id", SchedSumReaped());
+            // Was mislabeled "reaped task id" while logging SchedSumReaped()
+            // (the cumulative reap COUNT, not an id). Capture the ACTUAL id
+            // pre-free and log it so the freeze's last serial line names the
+            // real task instead of a running total.
+            core::LogWithValue(core::LogLevel::Info, "sched/reaper", "reaped task id", dead_id);
         }
     }
 }
